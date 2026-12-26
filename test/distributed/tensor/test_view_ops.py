@@ -502,8 +502,8 @@ class _ViewOpsTestBase(DTensorContinuousTestBase):
             )
 
 
-class TestViewOps(DTensorContinuousTestBase):
-    world_size = 6
+class TestViewOps(_ViewOpsTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @staticmethod
     def _get_all_factorizations(n):
@@ -615,8 +615,8 @@ class TestViewOps(DTensorContinuousTestBase):
         self.assertEqual(rules, expected_rule_output)
         self.call_dt_test(op, args, {}, self.device_mesh)
 
-    def test_illegal_views(self):
-        device_mesh = self.build_device_mesh()
+    def test_illegal_views(self, device):
+        device_mesh = self._get_mesh(device)
         # 1D mesh [6] (see above)
         tensor = torch.randn((6, 256))
         dtensor = distribute_tensor(tensor, device_mesh, [Replicate()])
@@ -644,30 +644,30 @@ class TestViewOps(DTensorContinuousTestBase):
         with self.assertRaisesRegex(RuntimeError, "Sharding propagation failed"):
             shard.view(8, 2, -1)
 
-    def test_expand_shard_on_broadcast_dim(self):
+    def test_expand_shard_on_broadcast_dim(self, device):
         x = torch.arange(3.0, device=self.device_type).reshape(3, 1)
         ops = {
             "expand": lambda t: t.expand(3, 4),
             "expand_copy": lambda t: torch.ops.aten.expand_copy.default(t, [3, 4]),
             "broadcast_to": lambda t: torch.broadcast_to(t, (2, 3, 4)),
         }
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
         for name, op in ops.items():
             with self.subTest(op=name):
                 result = op(distribute_tensor(x, mesh, [Shard(1)]))
                 self.assertEqual(result.placements, (Replicate(),))
                 self.assertEqual(result.full_tensor(), op(x))
 
-        mesh_2d = init_device_mesh(self.device_type, (self.world_size // 2, 2))
+        mesh_2d = self._get_mesh(device, (self.world_size // 2, 2))
         x = torch.arange(6.0, device=self.device_type).reshape(6, 1)
         result = distribute_tensor(x, mesh_2d, [Shard(0), Shard(1)]).expand(6, 4)
         self.assertEqual(result.placements, (Shard(0), Replicate()))
         self.assertEqual(result.full_tensor(), x.expand(6, 4))
 
-    def test_view_ops(self):
+    def test_view_ops(self, device):
         mesh_shape = (dist.get_world_size() // 2, 2)
-        self.device_mesh = init_device_mesh(
-            self.device_type, mesh_shape=mesh_shape, mesh_dim_names=("outer", "inner")
+        self.device_mesh = self._get_mesh(
+            device, mesh_shape, mesh_dim_names=("outer", "inner")
         )
         self.dimmap_test(torch.atleast_1d, (randn(()),), (Singleton(),))
         self.dimmap_test(torch.atleast_1d, (randn(24),), (InputDim(0),))
@@ -961,9 +961,9 @@ class TestViewOps(DTensorContinuousTestBase):
     #     ),
     # )
 
-    def test_complex_view_ops(self):
+    def test_complex_view_ops(self, device):
         self.device_mesh = DeviceMesh(
-            self.device_type, torch.arange(dist.get_world_size()).view(-1, 2)
+            torch.device(device).type, torch.arange(dist.get_world_size()).view(-1, 2)
         )
         inp = randn(24, 13, 2)
         intermediate = torch.view_as_complex(inp)
@@ -1005,13 +1005,15 @@ class TestViewOps(DTensorContinuousTestBase):
             )
             self.assertEqual(out, out_dt.full_tensor())
 
-    def test_view_as_complex_no_pmax_pmin(self):
+    def test_view_as_complex_no_pmax_pmin(self, device):
         """
         view_as_complex converts real tensors to complex. Complex numbers don't
         have a total ordering, so P(max) and P(min) placements are invalid.
         This test verifies that these placements are not propagated.
         """
-        device_mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        device_mesh = DeviceMesh(
+            torch.device(device).type, torch.arange(self.world_size)
+        )
         inp = torch.randn(8, 2)
 
         # Create input with P(sum) - this should work
@@ -1031,8 +1033,8 @@ class TestViewOps(DTensorContinuousTestBase):
         # P(max) should NOT propagate - output should be Replicate
         self.assertIsInstance(result_pmax.placements[0], Replicate)
 
-    def test_dtensor_view_empty(self):
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+    def test_dtensor_view_empty(self, device):
+        mesh = self._get_mesh(device)
         for from_size, to_size in [
             ((0,), (0, 4)),
             ((0, 4), (-1,)),
@@ -1061,11 +1063,11 @@ class TestViewOps(DTensorContinuousTestBase):
                     else:
                         self.assertEqual(out.full_tensor(), expected)
 
-    def test_dtensor_view_empty_keeps_shard(self):
+    def test_dtensor_view_empty_keeps_shard(self, device):
         # Empty shapes the grouping loop handles keep its dim map, so a shard
         # on a dim that maps one-to-one stays put with no communication.
-        mesh_1d = init_device_mesh(self.device_type, (self.world_size,))
-        mesh_2d = init_device_mesh(self.device_type, (2, self.world_size // 2))
+        mesh_1d = self._get_mesh(device)
+        mesh_2d = self._get_mesh(device, (2, self.world_size // 2))
         full = torch.empty(6, 0, 4, device=self.device_type)
         expected = full.view(2, 3, 0, 4)
         for mesh, placements, out_placements in [
@@ -1082,7 +1084,7 @@ class TestViewOps(DTensorContinuousTestBase):
                 self.assertEqual(out.placements, out_placements)
                 self.assertEqual(out.full_tensor(), expected)
 
-    def test_dtensor_view_op_uneven(self):
+    def test_dtensor_view_op_uneven(self, device):
         """
         When the sharded dimension is unchanged, the view op should not trigger any communication.
         And the behavior should be the same as operating under single-device.
@@ -1095,7 +1097,7 @@ class TestViewOps(DTensorContinuousTestBase):
         dim0_sizes = [1, self.world_size + 1]
         for dim0_size in dim0_sizes:
             p = torch.randn(dim0_size, 2, 2, 2)
-            mesh = init_device_mesh(self.device_type, (self.world_size,))
+            mesh = self._get_mesh(device)
             dtensor = distribute_tensor(p, mesh, [Shard(0)])
 
             with CommDebugMode() as comm_mode:
@@ -1203,7 +1205,7 @@ class TestViewOps(DTensorContinuousTestBase):
         else:
             self.assertEqual(comm_mode.get_total_counts(), 0)
 
-    def test_dtensor_flatten_split_multi_mesh(self):
+    def test_dtensor_flatten_split_multi_mesh(self, device):
         """Test views producing Split(Flatten) rules.
 
         Complements test_dtensor_flatten_multi_mesh (pure Flatten rules) and
@@ -1218,7 +1220,7 @@ class TestViewOps(DTensorContinuousTestBase):
         for mesh_shape in [(self.world_size,), (3, 2)]:
             if self.world_size < math.prod(mesh_shape):
                 continue
-            mesh = init_device_mesh(self.device_type, mesh_shape)
+            mesh = self._get_mesh(device, mesh_shape)
             for shard_mesh_dim in range(mesh.ndim):
                 M = mesh.size(shard_mesh_dim)
                 dim_vals = [2 * M - 1, 2 * M, 2 * M + 1]
@@ -1256,7 +1258,7 @@ class TestViewOps(DTensorContinuousTestBase):
                                     mesh,
                                 )
 
-    def test_dtensor_flatten_multi_mesh(self):
+    def test_dtensor_flatten_multi_mesh(self, device):
         """Test flatten operations across 1D and 2D meshes with all placement patterns.
 
         Iterates over 1D and 2D mesh configurations to test single-shard (S, SR, RS),
@@ -1269,7 +1271,7 @@ class TestViewOps(DTensorContinuousTestBase):
         for mesh_shape, patterns in cases:
             if self.world_size < math.prod(mesh_shape):
                 continue
-            mesh = init_device_mesh(self.device_type, mesh_shape)
+            mesh = self._get_mesh(device, mesh_shape)
             mesh_ndim = len(mesh_shape)
             for pattern in patterns:
                 shard_mesh_dims = [i for i, p in enumerate(pattern) if p == "S"]
@@ -1560,7 +1562,7 @@ class TestViewOps(DTensorContinuousTestBase):
         self.assertEqual(inps_viewed._local_tensor, expected_local_tensor)
         self.assertEqual(comm_mode.get_total_counts(), 0)
 
-    def test_dtensor_flatten_shard_outside_range(self):
+    def test_dtensor_flatten_shard_outside_range(self, device):
         """Test that Shard on a dim outside the flatten range passes through correctly.
 
         When flattening dims [flatten_start, flatten_end), a Shard on a dim outside
@@ -1568,7 +1570,7 @@ class TestViewOps(DTensorContinuousTestBase):
         - Shard before range: dim unchanged
         - Shard after range: dim shifts by -(flatten_end - flatten_start - 1)
         """
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
         # Use sizes divisible by mesh size to avoid uneven-shard complications
         dim_size = mesh.size(0) * 2
         test_cases = [
@@ -1621,7 +1623,7 @@ class TestViewOps(DTensorContinuousTestBase):
                 self.assertEqual(comm_mode.get_total_counts(), 0)
 
         # 2D mesh: test shard outside range with (Shard, Replicate) and (Replicate, Shard)
-        mesh_2d = init_device_mesh(self.device_type, (3, self.world_size // 3))
+        mesh_2d = self._get_mesh(device, (3, self.world_size // 3))
         dim_size_2d = mesh_2d.size(0) * mesh_2d.size(1) * 2
         test_cases_2d = [
             # (tensor_dims, flatten_start, flatten_end, shard_dim)
@@ -1671,14 +1673,14 @@ class TestViewOps(DTensorContinuousTestBase):
                     self.assertEqual(dt_flat._local_tensor, expected_local)
                     self.assertEqual(comm_mode.get_total_counts(), 0)
 
-    def test_dtensor_flatten_unflatten_roundtrip(self):
+    def test_dtensor_flatten_unflatten_roundtrip(self, device):
         """Flatten then unflatten should recover the original placements and data.
 
         Tests the full round-trip: DTensor -> flatten -> unflatten -> compare with original.
         Covers sharding on dims before, within, and after the flatten range.
         Also tests unflatten -> flatten direction.
         """
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
         dim_size = mesh.size(0) * 2  # evenly divisible
 
         # flatten -> unflatten round-trip
@@ -1810,8 +1812,8 @@ class TestViewOps(DTensorContinuousTestBase):
                 tensor_dims[shard_dim] = shard_dim_value
                 yield list(tensor_dims)
 
-    def test_dtensor_unflatten_1d(self):
-        mesh: DeviceMesh = init_device_mesh(self.device_type, (self.world_size,))
+    def test_dtensor_unflatten_1d(self, device):
+        mesh: DeviceMesh = self._get_mesh(device)
 
         # flatten -> view -> unflatten
         for tensor_ndim in [2, 3, 4]:
@@ -1993,7 +1995,7 @@ class TestViewOps(DTensorContinuousTestBase):
                 )._local_tensor
                 self.assertEqual(inps_viewed._local_tensor, expected_local)
 
-    def test_dtensor_unflatten_multi_mesh(self):
+    def test_dtensor_unflatten_multi_mesh(self, device):
         """Test unflatten across 2D and 3D meshes with all placement patterns.
 
         Iterates over 2D and 3D mesh configurations to test multi-shard (SS, SSS),
@@ -2012,7 +2014,7 @@ class TestViewOps(DTensorContinuousTestBase):
         for mesh_shape, num_rep in cases:
             if self.world_size < math.prod(mesh_shape):
                 continue
-            mesh = init_device_mesh(self.device_type, mesh_shape)
+            mesh = self._get_mesh(device, mesh_shape)
             mesh_ndim = len(mesh_shape)
             num_shard = mesh_ndim - num_rep
             flattened_size = math.prod(mesh_shape) * 12
@@ -2166,10 +2168,10 @@ class TestViewOps(DTensorContinuousTestBase):
         )._local_tensor
         self.assertEqual(inps_viewed._local_tensor, expected_local_tensor)
 
-    def test_dtensor_flatten_unflatten_2d_reversed_mesh(self):
+    def test_dtensor_flatten_unflatten_2d_reversed_mesh(self, device):
         """Test flatten/unflatten with reversed mesh shape (2, 3) to catch ordering bugs."""
         self.assertEqual(self.world_size, 6)
-        mesh = init_device_mesh(self.device_type, (2, self.world_size // 2))
+        mesh = self._get_mesh(device, (2, self.world_size // 2))
         dim_size = mesh.size(0) * mesh.size(1) * 2  # divisible by both mesh dims
 
         # Flatten with (S, S) pattern
@@ -2222,9 +2224,9 @@ class TestViewOps(DTensorContinuousTestBase):
                                 mesh,
                             )
 
-    def test_dtensor_unflatten_ss_and_s_same_dim(self):
+    def test_dtensor_unflatten_ss_and_s_same_dim(self, device):
         """Test unflatten when _StridedShard and Shard both shard the same tensor dim."""
-        mesh = init_device_mesh(self.device_type, (3, self.world_size // 3))
+        mesh = self._get_mesh(device, (3, self.world_size // 3))
 
         global_tensor = torch.arange(4 * 6 * 3).view(4, 6, 3)
         inps = distribute_tensor(global_tensor, mesh, [Shard(1), Shard(0)])
@@ -2254,14 +2256,14 @@ class TestViewOps(DTensorContinuousTestBase):
         )._local_tensor
         self.assertEqual(unflattened._local_tensor, expected_local)
 
-    def test_flatten_then_sum_non_shard_dim(self):
+    def test_flatten_then_sum_non_shard_dim(self, device):
         """Verify _StridedShard correctness through sum on a non-shard dim.
 
         sum uses map_placements_after_reduction which must preserve
         _StridedShard (with split_factor) when remapping dims after
         the reduced dim is removed.
         """
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
         shape = (4, self.world_size * 2, 6)
         full = torch.randn(*shape, device=self.device_type)
         dt = distribute_tensor(full, mesh, [Shard(1)])
@@ -2303,13 +2305,13 @@ class TestViewOps(DTensorContinuousTestBase):
         )
         self.assertEqual(result3.full_tensor(), flat_full2.sum(dim=0))
 
-    def test_flatten_then_softmax(self):
+    def test_flatten_then_softmax(self, device):
         """Verify _StridedShard correctness through softmax.
 
         softmax uses replicate_reduction_dims which only checks isinstance(p, Shard).
         _StridedShard on the softmax dim may not be replicated, producing wrong results.
         """
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
         shape = (4, self.world_size * 2, 6)
         full = torch.randn(*shape, device=self.device_type)
         dt = distribute_tensor(full, mesh, [Shard(1)])
@@ -2326,13 +2328,13 @@ class TestViewOps(DTensorContinuousTestBase):
         result = torch.softmax(dt_flat, dim=-1)
         self.assertEqual(result.full_tensor(), torch.softmax(flat_full, dim=-1))
 
-    def test_flatten_then_layer_norm(self):
+    def test_flatten_then_layer_norm(self, device):
         """Verify _StridedShard correctness through layer_norm.
 
         layer_norm uses _replicate_dims_start_at which only checks isinstance(p, Shard).
         _StridedShard on normalized dims may not be replicated.
         """
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
         shape = (4, self.world_size * 2, 6)
         full = torch.randn(*shape, device=self.device_type)
         dt = distribute_tensor(full, mesh, [Shard(1)])
@@ -2355,14 +2357,14 @@ class TestViewOps(DTensorContinuousTestBase):
             torch.nn.functional.layer_norm(flat_full, list(flat_full.shape)),
         )
 
-    def test_flatten_then_transpose(self):
+    def test_flatten_then_transpose(self, device):
         """Verify _StridedShard correctness through transpose.
 
         aten.transpose.int goes through view op propagation which handles
         _StridedShard. aten.t uses a single-dim strategy in _matrix_ops.py
         which swaps the dim for both Shard and _StridedShard.
         """
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
         shape = (4, self.world_size * 2, 6)
         full = torch.randn(*shape, device=self.device_type)
         dt = distribute_tensor(full, mesh, [Shard(1)])
@@ -2442,13 +2444,13 @@ class TestViewOps(DTensorContinuousTestBase):
         )
         self.assertEqual(result3.full_tensor(), full3.flatten(1, 2).t())
 
-    def test_flatten_then_nll_loss(self):
+    def test_flatten_then_nll_loss(self, device):
         """Verify _StridedShard correctness through nll_loss.
 
         nll_loss_forward_strategy uses replicate_reduction_dims on the channel
         dim and _skip_dim to build target placements.
         """
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
         num_classes = 10
 
         # 2D input: (N, C) — _StridedShard on batch dim (dim 0), which is
@@ -2503,14 +2505,14 @@ class TestViewOps(DTensorContinuousTestBase):
         )
         self.assertEqual(result_3d.full_tensor(), expected_3d)
 
-    def test_flatten_then_select(self):
+    def test_flatten_then_select(self, device):
         """Verify _StridedShard correctness through select.
 
         select removes a dim, so select_int_strategy must detect
         _StridedShard (which is_sharded() misses) and call
         shift_shard_dims_after_remove to adjust the shard dim.
         """
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
         shape = (2, 3, 4, self.world_size * 2)
         full = torch.randn(*shape, device=self.device_type)
         dt = distribute_tensor(full, mesh, [Shard(3)])
@@ -2541,13 +2543,13 @@ class TestViewOps(DTensorContinuousTestBase):
         self.assertNotIsInstance(result2.placements[0], _StridedShard)
         self.assertEqual(result2.full_tensor(), expected2)
 
-    def test_flatten_then_unbind(self):
+    def test_flatten_then_unbind(self, device):
         """Verify _StridedShard correctness through unbind.
 
         unbind removes a dim via shift_shard_dims_after_remove, which
         must preserve split_factor when shifting _StridedShard dims.
         """
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
         shape = (2, 3, 4, self.world_size * 2)
         full = torch.randn(*shape, device=self.device_type)
         dt = distribute_tensor(full, mesh, [Shard(3)])
@@ -2591,13 +2593,13 @@ class TestViewOps(DTensorContinuousTestBase):
             self.assertEqual(r.placements[0].split_factor, orig_split_factor2)
             self.assertEqual(r.full_tensor(), e)
 
-    def test_flatten_then_stack(self):
+    def test_flatten_then_stack(self, device):
         """Verify _StridedShard correctness through stack.
 
         stack inserts a new dim via shift_shard_dims_after_insert, which
         must preserve split_factor when shifting _StridedShard dims.
         """
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
         shape = (4, self.world_size * 2, 6)
         full = torch.randn(*shape, device=self.device_type)
         dt = distribute_tensor(full, mesh, [Shard(1)])
@@ -2622,7 +2624,7 @@ class TestViewOps(DTensorContinuousTestBase):
         self.assertEqual(result2.placements[0].split_factor, orig_split_factor)
         self.assertEqual(result2.full_tensor(), expected2)
 
-    def test_flatten_then_slice(self):
+    def test_flatten_then_slice(self, device):
         """Verify _StridedShard correctness through slice.
 
         aten.slice.Tensor goes through gen_slice_strategy which uses
@@ -2630,7 +2632,7 @@ class TestViewOps(DTensorContinuousTestBase):
         matches the _StridedShard dim, the strategy should redistribute
         to Replicate first, otherwise results are silently wrong.
         """
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
         shape = (4, self.world_size * 2, 6)
         full = torch.randn(*shape, device=self.device_type)
         dt = distribute_tensor(full, mesh, [Shard(1)])
@@ -2649,7 +2651,7 @@ class TestViewOps(DTensorContinuousTestBase):
         expected2 = flat_full[:, :3]
         self.assertEqual(result2.full_tensor(), expected2)
 
-    def test_flatten_then_slice_scatter(self):
+    def test_flatten_then_slice_scatter(self, device):
         """Verify _StridedShard correctness through slice_scatter.
 
         gen_slice_scatter_strategy uses replicate_tensor_dim which only
@@ -2657,7 +2659,7 @@ class TestViewOps(DTensorContinuousTestBase):
         scatter dim matches the _StridedShard dim and all strategies are
         filtered, replicate_tensor_dim should replicate it but doesn't.
         """
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
         shape = (4, self.world_size * 2, 6)
         full = torch.randn(*shape, device=self.device_type)
         dt = distribute_tensor(full, mesh, [Shard(1)])
@@ -2681,14 +2683,14 @@ class TestViewOps(DTensorContinuousTestBase):
         expected2 = flat_full.slice_scatter(src2_full, dim=1, start=0, end=3)
         self.assertEqual(result2.full_tensor(), expected2)
 
-    def test_flatten_then_slice_backward(self):
+    def test_flatten_then_slice_backward(self, device):
         """Verify _StridedShard correctness through slice backward.
 
         slice_backward_rules only checks isinstance(p, Shard), missing
         _StridedShard. When the slice dim matches the _StridedShard dim,
         gradients are computed on the wrong local shards.
         """
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
         shape = (4, self.world_size * 2, 6)
         full = torch.randn(*shape, device=self.device_type)
         full_req = full.clone().requires_grad_(True)
@@ -2706,14 +2708,14 @@ class TestViewOps(DTensorContinuousTestBase):
         (flat_full[:half].sum()).backward()
         self.assertEqual(dt_flat.grad.full_tensor(), full_req.grad.flatten(0, 1))
 
-    def test_flatten_then_cat_on_strided_shard_dim(self):
+    def test_flatten_then_cat_on_strided_shard_dim(self, device):
         """Verify _StridedShard correctness through cat on the shard dim.
 
         cat_strategy uses is_tensor_dim_sharded which calls is_shard(),
         missing _StridedShard. When cat dim == _StridedShard dim, the
         strategy won't unshard first, producing wrong results.
         """
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
         shape = (4, self.world_size * 2, 6)
         full = torch.randn(*shape, device=self.device_type)
         dt = distribute_tensor(full, mesh, [Shard(1)])
@@ -2747,14 +2749,14 @@ class TestViewOps(DTensorContinuousTestBase):
         expected3 = torch.cat([flat_full2, flat_full2], dim=1)
         self.assertEqual(result3.full_tensor(), expected3)
 
-    def test_flatten_then_split_on_strided_shard_dim(self):
+    def test_flatten_then_split_on_strided_shard_dim(self, device):
         """Verify _StridedShard correctness through split on the shard dim.
 
         split_strategy uses is_tensor_dim_sharded which calls is_shard(),
         missing _StridedShard. When split dim == _StridedShard dim, the
         strategy won't unshard first, producing wrong results.
         """
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
         shape = (4, self.world_size * 2, 6)
         full = torch.randn(*shape, device=self.device_type)
         dt = distribute_tensor(full, mesh, [Shard(1)])
@@ -2793,13 +2795,13 @@ class TestViewOps(DTensorContinuousTestBase):
         for r, e in zip(results3, expected3):
             self.assertEqual(r.full_tensor(), e)
 
-    def test_flatten_then_unbind_on_strided_shard_dim(self):
+    def test_flatten_then_unbind_on_strided_shard_dim(self, device):
         """Unbinding on a _StridedShard dim raises.
 
         Redistributing would turn the view operation into a copy, so callers
         must redistribute explicitly before unbinding.
         """
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
         shape = (2, self.world_size * 2, 3)
         full = torch.randn(*shape, device=self.device_type)
         dt = distribute_tensor(full, mesh, [Shard(1)])
@@ -2817,7 +2819,7 @@ class TestViewOps(DTensorContinuousTestBase):
                 torch.unbind(dt_flat, dim=0)
         self.assertEqual(comm_mode.get_total_counts(), 0)
 
-    def test_flatten_then_add_strided_shard_inputs(self):
+    def test_flatten_then_add_strided_shard_inputs(self, device):
         """Verify _StridedShard is treated as shard in placement merge.
 
         Binary ops (e.g. add) with two _StridedShard inputs go through
@@ -2826,7 +2828,7 @@ class TestViewOps(DTensorContinuousTestBase):
         causing it to fall through to the Replicate branch and triggering
         an unnecessary all-gather before the elementwise op.
         """
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
         shape = (4, self.world_size * 2, 6)
         full_a = torch.randn(*shape, device=self.device_type)
         full_b = torch.randn(*shape, device=self.device_type)
@@ -2850,7 +2852,7 @@ class TestViewOps(DTensorContinuousTestBase):
         # all-gather would be emitted here.
         self.assertEqual(comm_mode.get_total_counts(), 0)
 
-    def test_flatten_then_redistribute_backward_partial(self):
+    def test_flatten_then_redistribute_backward_partial(self, device):
         """Verify backward normalize handles _StridedShard → Partial.
 
         In the backward pass of Redistribute, the code normalizes
@@ -2859,7 +2861,7 @@ class TestViewOps(DTensorContinuousTestBase):
         so _StridedShard → Partial would keep the Partial placement
         instead of normalizing to Replicate.
         """
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
         shape = (4, self.world_size * 2, 6)
         full = torch.randn(*shape, device=self.device_type)
 
@@ -2877,7 +2879,7 @@ class TestViewOps(DTensorContinuousTestBase):
         expected_grad = torch.ones_like(full.flatten(0, 1))
         self.assertEqual(dt_flat.grad.full_tensor(), expected_grad)
 
-    def test_unpack_hook_tp_with_strided_shard(self):
+    def test_unpack_hook_tp_with_strided_shard(self, device):
         """_unpack_hook_tp must redistribute _StridedShard to Replicate.
 
         _unpack_hook_tp restores activations before recomputation in BWD.
@@ -2886,7 +2888,7 @@ class TestViewOps(DTensorContinuousTestBase):
         """
         from torch.distributed.tensor.parallel.input_reshard import _unpack_hook_tp
 
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
         shape = (4, self.world_size * 2, 6)
         full = torch.randn(*shape, device=self.device_type)
         dt = distribute_tensor(full, mesh, [Shard(1)])
@@ -2899,22 +2901,22 @@ class TestViewOps(DTensorContinuousTestBase):
         self.assertTrue(result.placements[0].is_replicate())
         self.assertEqual(result.full_tensor(), full.flatten(0, 1))
 
-    def test_view_redistribution(self):
+    def test_view_redistribution(self, device):
         """
         This test is added to demonstrate "incorrect" view ops behavior if redistribution happens.
         """
 
         x = torch.randn(4, 4)
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
         dtensor_x = distribute_tensor(x, mesh, (Shard(0),))
 
         with self.assertRaisesRegex(RuntimeError, "Sharding propagation failed"):
             dtensor_x.view(-1, 8)
 
-    def test_transpose_0d(self):
+    def test_transpose_0d(self, device):
         # ATen accepts dims 0 / -1 for a 0-d tensor (the transpose is the
         # identity); the DTensor dim map used to index an empty dim list.
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
         x = torch.tensor(3.0, device=self.device_type)
         dx = distribute_tensor(x, mesh, [Replicate()])
         for fn in (
@@ -2926,8 +2928,8 @@ class TestViewOps(DTensorContinuousTestBase):
             self.assertEqual(out.placements, (Replicate(),))
             self.assertEqual(out.full_tensor(), fn(x))
 
-    def test_transpose_copy(self):
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+    def test_transpose_copy(self, device):
+        mesh = self._get_mesh(device)
         x = torch.randn(6, 12, device=self.device_type)
         for placement, expected in (
             (Shard(0), Shard(1)),
@@ -2941,8 +2943,8 @@ class TestViewOps(DTensorContinuousTestBase):
             self.assertEqual(out.placements, (expected,))
             self.assertEqual(out.full_tensor(), torch.transpose_copy(x, 0, 1))
 
-    def test_squeeze_(self):
-        mesh_2d = init_device_mesh(self.device_type, (3, 2), mesh_dim_names=("a", "b"))
+    def test_squeeze_(self, device):
+        mesh_2d = self._get_mesh(device, (3, 2), mesh_dim_names=("a", "b"))
         self.init_manual_seed_for_rank()
         x = torch.randn((1, 4), device=self.device_type)
         dist_x = DTensor.from_local(x, mesh_2d, [Partial(), Shard(1)])
@@ -2966,9 +2968,9 @@ class TestViewOps(DTensorContinuousTestBase):
             torch.ops.aten.squeeze_.dim(dist_y, 0)
         self.assertEqual(comm_mode.get_total_counts(), 0)
 
-    def test_squeeze_variants(self):
+    def test_squeeze_variants(self, device):
         """Test squeeze.default, squeeze.dim, and squeeze.dims with DTensor."""
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
 
         # squeeze.dims on sharded tensor - squeeze non-sharded dims
         with self.subTest("dims_sharded"):
@@ -3114,9 +3116,9 @@ class TestViewOps(DTensorContinuousTestBase):
                 with self.assertRaisesRegex(RuntimeError, "requires redistribution"):
                     op(*args)
 
-    def test_squeeze_comm_free_cases(self):
+    def test_squeeze_comm_free_cases(self, device):
         """Squeeze is comm-free when no sharded dim is removed."""
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
 
         # Non-sharded singleton removed (out-of-place), shard dim reindexes
         x = torch.randn(1, self.world_size, device=self.device_type)
@@ -3150,8 +3152,8 @@ class TestViewOps(DTensorContinuousTestBase):
         self.assertEqual(result2.full_tensor(), x2.squeeze(0))
 
         # 2D mesh: both shard dims reindex
-        mesh_2d = init_device_mesh(
-            self.device_type, (2, self.world_size // 2), mesh_dim_names=("dp", "tp")
+        mesh_2d = self._get_mesh(
+            device, (2, self.world_size // 2), mesh_dim_names=("dp", "tp")
         )
         x3 = torch.randn(1, 2, self.world_size // 2, device=self.device_type)
         dt3 = distribute_tensor(x3, mesh_2d, [Shard(1), Shard(2)])
@@ -3173,28 +3175,28 @@ class TestViewOps(DTensorContinuousTestBase):
             subtest(((1, 6, 1, 6), 3, None, 1), name="no_zero"),
         ],
     )
-    def test_squeeze_zero_size_dims(self, shape, shard_dim, dims, expected_dim):
+    def test_squeeze_zero_size_dims(self, device, shape, shard_dim, dims, expected_dim):
         # eager squeeze only removes size-1 dims, size-0 dims keep their shard
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
         x = torch.arange(math.prod(shape), device=self.device_type).reshape(shape)
         args = () if dims is None else (dims,)
         result = distribute_tensor(x, mesh, [Shard(shard_dim)]).squeeze(*args)
         self.assertEqual(result.placements, (Shard(expected_dim),))
         self.assertEqual(result.full_tensor(), x.squeeze(*args))
 
-    def test_squeeze_zero_size_dims_2d_mesh(self):
-        mesh = init_device_mesh(self.device_type, (2, self.world_size // 2))
+    def test_squeeze_zero_size_dims_2d_mesh(self, device):
+        mesh = self._get_mesh(device, (2, self.world_size // 2))
         x = torch.empty(1, 0, 0, 6, device=self.device_type)
         result = distribute_tensor(x, mesh, [Shard(3), Shard(2)]).squeeze()
         self.assertEqual(result.placements, (Shard(2), Shard(1)))
         self.assertEqual(result.full_tensor(), x.squeeze())
 
-    def test_storage_offset_slice(self):
+    def test_storage_offset_slice(self, device):
         """
         Test that storage_offset is properly tracked on DTensor when slicing
         a replicated tensor.
         """
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
 
         # Create a replicated DTensor
         tensor = torch.randn(10, device=self.device_type)
@@ -3219,12 +3221,12 @@ class TestViewOps(DTensorContinuousTestBase):
         expected = tensor[1:]
         self.assertEqual(sliced_dtensor.full_tensor(), expected)
 
-    def test_storage_offset_shard_dim0_slice_dim1(self):
+    def test_storage_offset_shard_dim0_slice_dim1(self, device):
         """
         Test that storage_offset is properly tracked when tensor is sharded on dim 0
         and sliced on dim 1.
         """
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
 
         # Create a 2D tensor and shard on dim 0
         tensor = torch.randn(12, 8, device=self.device_type)
@@ -3250,12 +3252,12 @@ class TestViewOps(DTensorContinuousTestBase):
         expected = tensor[:, 2:]
         self.assertEqual(sliced_dtensor.full_tensor(), expected)
 
-    def test_storage_offset_shard_dim1_slice_dim0(self):
+    def test_storage_offset_shard_dim1_slice_dim0(self, device):
         """
         Test that storage_offset is properly tracked when tensor is sharded on dim 1
         and sliced on dim 0.
         """
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
 
         # Create a 2D tensor and shard on dim 1
         tensor = torch.randn(10, 12, device=self.device_type)
@@ -3611,7 +3613,6 @@ class TestStridedShardPropagation(_ViewOpsTestBase):
         self.assertEqual(result.full_tensor(), expected)
 
 
-instantiate_parametrized_tests(TestViewOps)
 TestViewOpsWithLocalTensor = create_local_tensor_test_class(
     TestViewOps,
     skipped_tests=[
@@ -3623,6 +3624,8 @@ TestViewOpsWithLocalTensor = create_local_tensor_test_class(
     ],
     base_class=LocalDTensorContinuousTestBase,
 )
+instantiate_device_type_tests(TestViewOps, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestViewOpsWithLocalTensor, globals(), allow_xpu=True)
 
 TestStridedShardPropagationWithLocalTensor = create_local_tensor_test_class(
     TestStridedShardPropagation, base_class=LocalDTensorContinuousTestBase
