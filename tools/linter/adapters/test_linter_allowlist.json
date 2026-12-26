@@ -120,7 +120,6 @@
       "test/distributed/tensor/test_compile_on_one_rank.py",
       "test/distributed/tensor/test_convolution_ops.py",
       "test/distributed/tensor/test_decompositions.py",
-      "test/distributed/tensor/test_dtensor.py",
       "test/distributed/tensor/test_dtensor_compile.py",
       "test/distributed/tensor/test_dtensor_dispatch_overhead.py",
       "test/distributed/tensor/test_dtensor_logging.py",
